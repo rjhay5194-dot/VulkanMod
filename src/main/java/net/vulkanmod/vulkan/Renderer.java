@@ -7,7 +7,7 @@ import net.minecraft.client.Minecraft;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.mixin.window.WindowAccessor;
-import net.vulkanmod.render.shader.PipelineManager;
+import net.vulkanmod.render.PipelineManager;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.chunk.buffer.UploadManager;
 import net.vulkanmod.render.profiling.Profiler;
@@ -54,6 +54,7 @@ public class Renderer {
     private static VkDevice device;
 
     private static boolean swapChainUpdate = false;
+    public static boolean skipRendering = false;
 
     public static void initRenderer() {
         INSTANCE = new Renderer();
@@ -95,7 +96,7 @@ public class Renderer {
     private RenderPass boundRenderPass;
 
     private static int currentFrame = 0;
-    private static int imageIndex = 0;
+    private static int imageIndex;
     private static int lastReset = -1;
     private VkCommandBuffer currentCmdBuffer;
     private boolean recordingCmds = false;
@@ -176,15 +177,12 @@ public class Renderer {
     }
 
     private void createSyncObjects() {
-        // Render finished semaphore are signaled only after vkQueuePresentKHR has finished execution,
-        // only vkAcquireNextImageKHR can guarantee that, hence we need as many semaphores as swapchain images
-        int swapChainImages = swapChain.getImagesNum();
-        renderFinishedSemaphores = new ArrayList<>(swapChainImages);
-
         imageAvailableSemaphores = new ArrayList<>(framesNum);
+        renderFinishedSemaphores = new ArrayList<>(framesNum);
         inFlightFences = new ArrayList<>(framesNum);
 
         try (MemoryStack stack = stackPush()) {
+
             VkSemaphoreCreateInfo semaphoreInfo = VkSemaphoreCreateInfo.calloc(stack);
             semaphoreInfo.sType(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
 
@@ -199,23 +197,18 @@ public class Renderer {
             for (int i = 0; i < framesNum; i++) {
 
                 if (vkCreateSemaphore(device, semaphoreInfo, null, pImageAvailableSemaphore) != VK_SUCCESS
+                    || vkCreateSemaphore(device, semaphoreInfo, null, pRenderFinishedSemaphore) != VK_SUCCESS
                     || vkCreateFence(device, fenceInfo, null, pFence) != VK_SUCCESS) {
 
                     throw new RuntimeException("Failed to create synchronization objects for the frame: " + i);
                 }
 
                 imageAvailableSemaphores.add(pImageAvailableSemaphore.get(0));
-                inFlightFences.add(pFence.get(0));
-            }
-
-            for (int i = 0; i < swapChain.getImagesNum(); ++i) {
-                if (vkCreateSemaphore(device, semaphoreInfo, null, pRenderFinishedSemaphore) != VK_SUCCESS) {
-
-                    throw new RuntimeException("Failed to create synchronization objects for the image: " + i);
-                }
-
                 renderFinishedSemaphores.add(pRenderFinishedSemaphore.get(0));
+                inFlightFences.add(pFence.get(0));
+
             }
+
         }
     }
 
@@ -225,6 +218,14 @@ public class Renderer {
         p.round();
         p.push("Frame_ops");
 
+        // runTick might be called recursively,
+        // this check forces sync to avoid upload corruption
+        if (lastReset == currentFrame) {
+            submitUploads();
+            waitFences();
+        }
+        lastReset = currentFrame;
+
         drawer.resetBuffers(currentFrame);
 
         WorldRenderer.getInstance().uploadSections();
@@ -232,17 +233,31 @@ public class Renderer {
     }
 
     public void beginFrame() {
-        this.recursion++;
-
-        if (swapChainUpdate && recursion <= 1) {
+        if (swapChainUpdate) {
             recreateSwapChain();
             swapChainUpdate = false;
+
+            if (getSwapChain().getWidth() == 0 && getSwapChain().getHeight() == 0) {
+                skipRendering = true;
+                Minecraft.getInstance().noRender = true;
+            } else {
+                skipRendering = false;
+                Minecraft.getInstance().noRender = false;
+            }
         }
+
+        if (skipRendering) {
+            return;
+        }
+
+        this.recursion++;
 
         // In case this is a recursive call end prev frame
         if (this.recursion > 1) {
             this.endFrame();
         }
+
+        this.preInitFrame();
 
         Profiler p = Profiler.getMainProfiler();
         p.pop();
@@ -253,13 +268,8 @@ public class Renderer {
         p.pop();
         p.push("Begin_rendering");
 
-        submitUploads();
-
         MemoryManager.getInstance().initFrame(currentFrame);
         drawer.setCurrentFrame(currentFrame);
-        Vulkan.getStagingBuffers().beginFrame(currentFrame);
-
-        this.preInitFrame();
 
         resetDescriptors();
 
@@ -267,24 +277,23 @@ public class Renderer {
         vkResetCommandBuffer(currentCmdBuffer, 0);
 
         try (MemoryStack stack = stackPush()) {
-            // Check is swapchain has images before acquiring
-            if (swapChain.hasImages()) {
-                IntBuffer pImageIndex = stack.mallocInt(1);
-                long semaphore = imageAvailableSemaphores.get(currentFrame);
+            IntBuffer pImageIndex = stack.mallocInt(1);
 
-                int vkResult = vkAcquireNextImageKHR(device, swapChain.getId(), VUtil.UINT64_MAX,
-                                                     semaphore, VK_NULL_HANDLE, pImageIndex);
+            int vkResult = vkAcquireNextImageKHR(device, swapChain.getId(), VUtil.UINT64_MAX,
+                                                 imageAvailableSemaphores.get(currentFrame), VK_NULL_HANDLE, pImageIndex);
 
-                if (vkResult == VK_SUBOPTIMAL_KHR || vkResult == VK_ERROR_OUT_OF_DATE_KHR || swapChainUpdate) {
-                    swapChainUpdate = true;
-                }
-                else if (vkResult != VK_SUCCESS) {
-                    throw new RuntimeException("Cannot acquire next swap chain image: %s".formatted(VkResult.decode(vkResult)));
-                }
+            // Android fix: SUBOPTIMAL is expected when the surface transform is rotated; the image is still presentable
+            if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || swapChainUpdate) {
+                swapChainUpdate = true;
+                skipRendering = true;
+                this.beginFrame();
 
-                imageIndex = pImageIndex.get(0);
-                swapChain.setAcquired(true);
+                return;
+            } else if (vkResult != VK_SUCCESS) {
+                throw new RuntimeException("Cannot acquire next swap chain image: %s".formatted(VkResult.decode(vkResult)));
             }
+
+            imageIndex = pImageIndex.get(0);
 
             this.beginMainRenderPass(stack);
         }
@@ -311,7 +320,7 @@ public class Renderer {
     }
 
     public void endFrame() {
-        if (!recordingCmds)
+        if (skipRendering || !recordingCmds)
             return;
 
         if (this.recursion == 0) {
@@ -329,55 +338,37 @@ public class Renderer {
 
         submitFrame();
         recordingCmds = false;
-        this.boundRenderPass = null;
-        this.boundFramebuffer = null;
 
         p.pop();
         p.push("Post_rendering");
     }
 
     private void submitFrame() {
+        if (swapChainUpdate)
+            return;
+
         try (MemoryStack stack = stackPush()) {
             int vkResult;
 
             VkSubmitInfo submitInfo = VkSubmitInfo.calloc(stack);
             submitInfo.sType(VK_STRUCTURE_TYPE_SUBMIT_INFO);
 
-            // Submitted commands waited before main command buffer
-            int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
-            int totalWaitSemaphores = waitSemaphoreCount;
+            Synchronization.INSTANCE.addWaitSemaphore(imageAvailableSemaphores.get(currentFrame));
+            var waitSemaphores = Synchronization.INSTANCE.getWaitSemaphores(stack);
+            int waitSemaphoreCount = waitSemaphores.limit();
+            IntBuffer waitDstStageMask = stack.mallocInt(waitSemaphoreCount);
 
-            // Swapchain has an acquired image,
-            // the corresponding acquire operation has to be waited before running this command buffer
-            if (swapChain.isAcquired()) {
-                totalWaitSemaphores += 1;
-            }
-
-            LongBuffer waitSemaphores = stack.mallocLong(totalWaitSemaphores);
-            IntBuffer waitDstStageMask = stack.mallocInt(totalWaitSemaphores);
-
-            Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
-
-            for (int i = 0; i < waitSemaphoreCount; i++) {
+            for (int i = 0; i < waitSemaphoreCount - 1; i++) {
                 waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
             }
-
-            if (swapChain.isAcquired()) {
-                waitSemaphores.put(totalWaitSemaphores - 1, imageAvailableSemaphores.get(currentFrame));
-                waitDstStageMask.put(totalWaitSemaphores - 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-            }
-
-            waitSemaphores.position(0);
-            waitSemaphores.limit(totalWaitSemaphores);
+            // Image available semaphore mask
+            waitDstStageMask.put(waitSemaphoreCount - 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
             submitInfo.pWaitSemaphores(waitSemaphores);
             submitInfo.waitSemaphoreCount(waitSemaphores.limit());
             submitInfo.pWaitDstStageMask(waitDstStageMask);
+            submitInfo.pSignalSemaphores(stack.longs(renderFinishedSemaphores.get(currentFrame)));
             submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
-
-            if (swapChain.isAcquired()) {
-                submitInfo.pSignalSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)));
-            }
 
             vkResetFences(device, inFlightFences.get(currentFrame));
 
@@ -386,34 +377,30 @@ public class Renderer {
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
             }
 
+            VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack);
+            presentInfo.sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+
+            presentInfo.pWaitSemaphores(stack.longs(renderFinishedSemaphores.get(currentFrame)));
+
+            presentInfo.swapchainCount(1);
+            presentInfo.pSwapchains(stack.longs(swapChain.getId()));
+
+            presentInfo.pImageIndices(stack.ints(imageIndex));
+
+            vkResult = vkQueuePresentKHR(DeviceManager.getPresentQueue().vkQueue(), presentInfo);
+
+            // Android fix: ignore SUBOPTIMAL (see acquire)
+            if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || swapChainUpdate) {
+                swapChainUpdate = true;
+                return;
+            } else if (vkResult != VK_SUCCESS) {
+                throw new RuntimeException("Failed to present rendered frame: %s".formatted(VkResult.decode(vkResult)));
+            }
+
             // Semaphore waited command buffers will be reset right after waiting this command buffer's fence
             Synchronization.INSTANCE.scheduleCbReset();
 
-            if (swapChain.isAcquired()) {
-                VkPresentInfoKHR presentInfo = VkPresentInfoKHR.calloc(stack);
-                presentInfo.sType(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-
-                presentInfo.pWaitSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)));
-
-                presentInfo.swapchainCount(1);
-                presentInfo.pSwapchains(stack.longs(swapChain.getId()));
-
-                presentInfo.pImageIndices(stack.ints(imageIndex));
-
-                vkResult = vkQueuePresentKHR(DeviceManager.getPresentQueue().vkQueue(), presentInfo);
-
-                if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR || swapChainUpdate) {
-                    swapChainUpdate = true;
-                    return;
-                } else if (vkResult != VK_SUCCESS) {
-                    throw new RuntimeException("Failed to present rendered frame: %s".formatted(VkResult.decode(vkResult)));
-                }
-            }
-
-            Vulkan.getStagingBuffers().endFrame(currentFrame);
-
             currentFrame = (currentFrame + 1) % framesNum;
-            swapChain.setAcquired(false);
         }
     }
 
@@ -435,28 +422,11 @@ public class Renderer {
 
             submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
 
-            int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
-
-            LongBuffer waitSemaphores = stack.mallocLong(waitSemaphoreCount);
-            IntBuffer waitDstStageMask = stack.mallocInt(waitSemaphoreCount);
-
-            Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
-
-            for (int i = 0; i < waitSemaphoreCount; i++) {
-                waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-            }
-
-            waitSemaphores.position(0);
-            waitSemaphores.limit(waitSemaphoreCount);
-
-            submitInfo.pWaitSemaphores(waitSemaphores);
-            submitInfo.waitSemaphoreCount(waitSemaphores.limit());
-            submitInfo.pWaitDstStageMask(waitDstStageMask);
+            vkResetFences(device, inFlightFences.get(currentFrame));
 
             submitUploads();
             waitFences();
 
-            vkResetFences(device, inFlightFences.get(currentFrame));
             if ((vkResult = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
                 vkResetFences(device, inFlightFences.get(currentFrame));
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
@@ -490,7 +460,7 @@ public class Renderer {
     }
 
     public void endRenderPass(VkCommandBuffer commandBuffer) {
-        if (!recordingCmds || this.boundFramebuffer == null)
+        if (skipRendering || !recordingCmds || this.boundFramebuffer == null)
             return;
 
         this.boundRenderPass.endRenderPass(commandBuffer);
@@ -502,6 +472,10 @@ public class Renderer {
     }
 
     public boolean beginRenderPass(RenderPass renderPass, Framebuffer framebuffer) {
+        // TODO: minimizing could trigger this preventing rendering (e.g. texture atlas uploads)
+        if (skipRendering)
+            return false;
+
         if (!recordingCmds) {
             this.beginFrame();
 
@@ -620,9 +594,6 @@ public class Renderer {
         for (int i = 0; i < framesNum; ++i) {
             vkDestroyFence(device, inFlightFences.get(i), null);
             vkDestroySemaphore(device, imageAvailableSemaphores.get(i), null);
-        }
-
-        for (int i = 0; i < swapChain.getImagesNum(); ++i) {
             vkDestroySemaphore(device, renderFinishedSemaphores.get(i), null);
         }
     }
@@ -740,6 +711,9 @@ public class Renderer {
     }
 
     public static void clearAttachments(VkCommandBuffer commandBuffer, int attachments, int x, int y, int width, int height) {
+        if (skipRendering)
+            return;
+
         try (MemoryStack stack = stackPush()) {
             //ClearValues have to be different for each attachment to clear,
             //it seems it uses the same buffer: color and depth values override themselves
@@ -800,18 +774,10 @@ public class Renderer {
     }
 
     public static void resetViewport() {
-        Framebuffer framebuffer = INSTANCE.getMainPass().getMainFramebuffer();
+        int width = INSTANCE.getSwapChain().getWidth();
+        int height = INSTANCE.getSwapChain().getHeight();
 
-        if (framebuffer == null) {
-            return;
-        }
-
-        int width = framebuffer.getWidth();
-        int height = framebuffer.getHeight();
-
-        if (width > 0 && height > 0) {
-            setViewportState(0, 0, width, height);
-        }
+        setViewportState(0, 0, width, height);
     }
 
     public static void setViewportState(int x, int y, int width, int height) {
@@ -844,11 +810,9 @@ public class Renderer {
             return;
 
         try (MemoryStack stack = stackPush()) {
-            Framebuffer framebuffer = INSTANCE.boundFramebuffer;
-            int framebufferHeight = framebuffer.getHeight();
+            int framebufferHeight = INSTANCE.boundFramebuffer.getHeight();
 
             x = Math.max(0, x);
-            width = Math.min(width, framebuffer.getWidth());
 
             VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
             scissor.offset().set(x, framebufferHeight - (y + height));
@@ -869,11 +833,30 @@ public class Renderer {
     }
 
     public static void pushDebugSection(String s) {
-        Vulkan.Debug.pushDebugSection(INSTANCE.currentCmdBuffer, s);
+        if (Vulkan.ENABLE_VALIDATION_LAYERS) {
+            VkCommandBuffer commandBuffer = INSTANCE.currentCmdBuffer;
+
+            try (MemoryStack stack = stackPush()) {
+                VkDebugUtilsLabelEXT markerInfo = VkDebugUtilsLabelEXT.calloc(stack);
+                markerInfo.sType(VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT);
+                ByteBuffer string = stack.UTF8(s);
+                markerInfo.pLabelName(string);
+                vkCmdBeginDebugUtilsLabelEXT(commandBuffer, markerInfo);
+            }
+        }
     }
 
     public static void popDebugSection() {
-        Vulkan.Debug.popDebugSection(INSTANCE.currentCmdBuffer);
+        if (Vulkan.ENABLE_VALIDATION_LAYERS) {
+            VkCommandBuffer commandBuffer = INSTANCE.currentCmdBuffer;
+
+            vkCmdEndDebugUtilsLabelEXT(commandBuffer);
+        }
+    }
+
+    public static void popPushDebugSection(String s) {
+        popDebugSection();
+        pushDebugSection(s);
     }
 
     public static int getFramesNum() {
