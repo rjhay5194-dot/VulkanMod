@@ -279,7 +279,7 @@ public class Renderer {
                 if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || swapChainUpdate) {
                     swapChainUpdate = true;
                 }
-                else if (vkResult != VK_SUCCESS) {
+                else if (vkResult != VK_SUCCESS && vkResult != VK_SUBOPTIMAL_KHR) {
                     throw new RuntimeException("Cannot acquire next swap chain image: %s".formatted(VkResult.decode(vkResult)));
                 }
 
@@ -407,7 +407,7 @@ public class Renderer {
                 if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || swapChainUpdate) {
                     swapChainUpdate = true;
                     return;
-                } else if (vkResult != VK_SUCCESS) {
+                } else if (vkResult != VK_SUCCESS && vkResult != VK_SUBOPTIMAL_KHR) {
                     throw new RuntimeException("Failed to present rendered frame: %s".formatted(VkResult.decode(vkResult)));
                 }
             }
